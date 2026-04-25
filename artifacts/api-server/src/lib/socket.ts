@@ -69,6 +69,68 @@ export function initSocketServer(httpServer: HttpServer): Server {
       });
     });
 
+    // ── WebRTC signaling for 1:1 voice calls ─────────────────────────────
+    socket.on(
+      "call:invite",
+      (payload: { toUserId: string; callId: string }) => {
+        if (!payload?.toUserId || !payload?.callId) return;
+        io!.to(`user:${payload.toUserId}`).emit("call:invite", {
+          callId: payload.callId,
+          fromUserId: userId,
+        });
+      },
+    );
+
+    socket.on(
+      "call:accept",
+      (payload: { toUserId: string; callId: string }) => {
+        if (!payload?.toUserId || !payload?.callId) return;
+        io!.to(`user:${payload.toUserId}`).emit("call:accept", {
+          callId: payload.callId,
+          fromUserId: userId,
+        });
+      },
+    );
+
+    socket.on(
+      "call:reject",
+      (payload: { toUserId: string; callId: string; reason?: string }) => {
+        if (!payload?.toUserId || !payload?.callId) return;
+        io!.to(`user:${payload.toUserId}`).emit("call:reject", {
+          callId: payload.callId,
+          fromUserId: userId,
+          reason: payload.reason ?? "rejected",
+        });
+      },
+    );
+
+    socket.on(
+      "call:end",
+      (payload: { toUserId: string; callId: string }) => {
+        if (!payload?.toUserId || !payload?.callId) return;
+        io!.to(`user:${payload.toUserId}`).emit("call:end", {
+          callId: payload.callId,
+          fromUserId: userId,
+        });
+      },
+    );
+
+    socket.on(
+      "call:signal",
+      (payload: {
+        toUserId: string;
+        callId: string;
+        data: { sdp?: unknown; ice?: unknown };
+      }) => {
+        if (!payload?.toUserId || !payload?.callId || !payload?.data) return;
+        io!.to(`user:${payload.toUserId}`).emit("call:signal", {
+          callId: payload.callId,
+          fromUserId: userId,
+          data: payload.data,
+        });
+      },
+    );
+
     socket.on("disconnect", () => {
       const wentOffline = presence.disconnect(userId);
       if (wentOffline) {

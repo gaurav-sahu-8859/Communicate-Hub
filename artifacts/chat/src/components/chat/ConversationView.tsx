@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Send } from "lucide-react";
+import { Phone, Send } from "lucide-react";
 import { formatTime, formatRelative } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { Socket } from "socket.io-client";
@@ -18,9 +18,16 @@ import type { Socket } from "socket.io-client";
 interface Props {
   conversation: ConversationWithPeer;
   socket: Socket | null;
+  onStartCall: () => void;
+  callActive: boolean;
 }
 
-export function ConversationView({ conversation, socket }: Props) {
+export function ConversationView({
+  conversation,
+  socket,
+  onStartCall,
+  callActive,
+}: Props) {
   const { user: clerkUser } = useUser();
   const queryClient = useQueryClient();
   const { data: messages = [], refetch } = useListMessages(conversation.id, {
@@ -152,8 +159,10 @@ export function ConversationView({ conversation, socket }: Props) {
             {peer.displayName.slice(0, 2).toUpperCase()}
           </AvatarFallback>
         </Avatar>
-        <div>
-          <div className="font-semibold leading-tight">{peer.displayName}</div>
+        <div className="flex-1 min-w-0">
+          <div className="font-semibold leading-tight truncate">
+            {peer.displayName}
+          </div>
           <div className="text-xs text-muted-foreground">
             {peerTyping
               ? "typing…"
@@ -164,6 +173,16 @@ export function ConversationView({ conversation, socket }: Props) {
                   : "offline"}
           </div>
         </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          title="Voice call"
+          onClick={onStartCall}
+          disabled={callActive}
+          className="text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50"
+        >
+          <Phone className="h-5 w-5" />
+        </Button>
       </header>
 
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-6 space-y-4">
