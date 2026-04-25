@@ -8,10 +8,13 @@ export type CallState =
   | "connected"
   | "ended";
 
+export type CallKind = "audio" | "video";
+
 export interface CallSession {
   callId: string;
   peerUserId: string;
   isCaller: boolean;
+  kind: CallKind;
 }
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -22,7 +25,10 @@ const ICE_SERVERS: RTCIceServer[] = [
 interface CallManagerOptions {
   socket: Socket;
   onState: (state: CallState) => void;
+  onLocalStream: (stream: MediaStream | null) => void;
   onRemoteStream: (stream: MediaStream | null) => void;
+  onLocalVideoChange: (enabled: boolean) => void;
+  onRemoteVideoChange: (enabled: boolean) => void;
   onIncoming: (session: CallSession) => void;
   onEnded: (reason?: string) => void;
 }
@@ -35,6 +41,7 @@ export class CallManager {
   private pendingIce: RTCIceCandidateInit[] = [];
   private remoteDescSet = false;
   private opts: CallManagerOptions;
+  private negotiating = false;
 
   constructor(opts: CallManagerOptions) {
     this.opts = opts;
@@ -47,24 +54,27 @@ export class CallManager {
   }
 
   private bindSocket() {
-    this.socket.on("call:invite", (e: { callId: string; fromUserId: string }) => {
-      // If already in a call, auto-reject
-      if (this.session) {
-        this.socket.emit("call:reject", {
-          toUserId: e.fromUserId,
+    this.socket.on(
+      "call:invite",
+      (e: { callId: string; fromUserId: string; kind?: CallKind }) => {
+        if (this.session) {
+          this.socket.emit("call:reject", {
+            toUserId: e.fromUserId,
+            callId: e.callId,
+            reason: "busy",
+          });
+          return;
+        }
+        this.session = {
           callId: e.callId,
-          reason: "busy",
-        });
-        return;
-      }
-      this.session = {
-        callId: e.callId,
-        peerUserId: e.fromUserId,
-        isCaller: false,
-      };
-      this.opts.onIncoming(this.session);
-      this.opts.onState("ringing");
-    });
+          peerUserId: e.fromUserId,
+          isCaller: false,
+          kind: e.kind === "video" ? "video" : "audio",
+        };
+        this.opts.onIncoming(this.session);
+        this.opts.onState("ringing");
+      },
+    );
 
     this.socket.on(
       "call:accept",
@@ -110,17 +120,29 @@ export class CallManager {
     );
   }
 
-  private async getMicStream(): Promise<MediaStream> {
-    if (this.localStream) return this.localStream;
-    this.localStream = await navigator.mediaDevices.getUserMedia({
+  private async getUserMedia(video: boolean): Promise<MediaStream> {
+    const constraints: MediaStreamConstraints = {
       audio: true,
-      video: false,
-    });
+      video: video
+        ? { width: { ideal: 1280 }, height: { ideal: 720 } }
+        : false,
+    };
+    return navigator.mediaDevices.getUserMedia(constraints);
+  }
+
+  private async ensureLocalStream(video: boolean): Promise<MediaStream> {
+    if (this.localStream) return this.localStream;
+    this.localStream = await this.getUserMedia(video);
+    this.opts.onLocalStream(this.localStream);
+    this.opts.onLocalVideoChange(
+      this.localStream.getVideoTracks().some((t) => t.enabled),
+    );
     return this.localStream;
   }
 
   private async startPeer(): Promise<void> {
-    const stream = await this.getMicStream();
+    if (!this.session) return;
+    const stream = await this.ensureLocalStream(this.session.kind === "video");
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.pc = pc;
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
@@ -135,13 +157,42 @@ export class CallManager {
       }
     };
 
-    const remote = new MediaStream();
     pc.ontrack = (ev) => {
-      ev.streams[0]?.getTracks().forEach((t) => remote.addTrack(t));
-      if (ev.streams[0]) {
-        this.opts.onRemoteStream(ev.streams[0]);
-      } else {
-        this.opts.onRemoteStream(remote);
+      const remote = ev.streams[0] ?? new MediaStream([ev.track]);
+      this.opts.onRemoteStream(remote);
+      const updateRemoteVideo = () => {
+        const hasLiveVideo = remote
+          .getVideoTracks()
+          .some((t) => !t.muted && t.readyState === "live" && t.enabled);
+        this.opts.onRemoteVideoChange(hasLiveVideo);
+      };
+      updateRemoteVideo();
+      ev.track.addEventListener("mute", updateRemoteVideo);
+      ev.track.addEventListener("unmute", updateRemoteVideo);
+      ev.track.addEventListener("ended", () => {
+        this.opts.onRemoteVideoChange(false);
+      });
+    };
+
+    pc.onnegotiationneeded = async () => {
+      // Only the caller (or whichever side toggled video) initiates renegotiation.
+      // We guard against firing before the initial offer/answer cycle is done.
+      if (!this.session || !this.pc) return;
+      if (this.negotiating) return;
+      try {
+        this.negotiating = true;
+        const offer = await this.pc.createOffer();
+        if (this.pc.signalingState !== "stable") return;
+        await this.pc.setLocalDescription(offer);
+        this.socket.emit("call:signal", {
+          toUserId: this.session.peerUserId,
+          callId: this.session.callId,
+          data: { sdp: this.pc.localDescription ?? offer },
+        });
+      } catch {
+        // ignore
+      } finally {
+        this.negotiating = false;
       }
     };
 
@@ -156,13 +207,21 @@ export class CallManager {
 
   private async createAndSendOffer(): Promise<void> {
     if (!this.pc || !this.session) return;
-    const offer = await this.pc.createOffer({ offerToReceiveAudio: true });
-    await this.pc.setLocalDescription(offer);
-    this.socket.emit("call:signal", {
-      toUserId: this.session.peerUserId,
-      callId: this.session.callId,
-      data: { sdp: offer },
-    });
+    this.negotiating = true;
+    try {
+      const offer = await this.pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true,
+      });
+      await this.pc.setLocalDescription(offer);
+      this.socket.emit("call:signal", {
+        toUserId: this.session.peerUserId,
+        callId: this.session.callId,
+        data: { sdp: offer },
+      });
+    } finally {
+      this.negotiating = false;
+    }
   }
 
   private async handleSignal(data: {
@@ -170,15 +229,17 @@ export class CallManager {
     ice?: RTCIceCandidateInit;
   }): Promise<void> {
     if (data.sdp) {
-      // Callee receives offer first — make sure peer is up
       if (!this.pc) {
         this.opts.onState("connecting");
         await this.startPeer();
       }
       const pc = this.pc!;
-      await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      } catch {
+        return;
+      }
       this.remoteDescSet = true;
-      // Flush any queued ICE
       for (const c of this.pendingIce) {
         try {
           await pc.addIceCandidate(new RTCIceCandidate(c));
@@ -212,39 +273,43 @@ export class CallManager {
     }
   }
 
-  async startCall(peerUserId: string): Promise<void> {
+  async startCall(peerUserId: string, kind: CallKind = "audio"): Promise<void> {
     if (this.session) return;
     const callId = crypto.randomUUID();
-    this.session = { callId, peerUserId, isCaller: true };
+    this.session = { callId, peerUserId, isCaller: true, kind };
 
-    // Pre-acquire mic so we can fail fast on permission denial
     try {
-      await this.getMicStream();
+      await this.ensureLocalStream(kind === "video");
     } catch (err) {
       this.cleanup();
       this.opts.onState("ended");
       this.opts.onEnded(
         err instanceof Error
-          ? `Microphone error: ${err.message}`
-          : "Microphone unavailable",
+          ? `${kind === "video" ? "Camera/Mic" : "Microphone"} error: ${err.message}`
+          : `${kind === "video" ? "Camera/Mic" : "Microphone"} unavailable`,
       );
       return;
     }
 
     this.opts.onState("calling");
-    this.socket.emit("call:invite", { toUserId: peerUserId, callId });
+    this.socket.emit("call:invite", {
+      toUserId: peerUserId,
+      callId,
+      kind,
+    });
   }
 
   async acceptIncoming(): Promise<void> {
     if (!this.session || this.session.isCaller) return;
+    const wantVideo = this.session.kind === "video";
     try {
-      await this.getMicStream();
+      await this.ensureLocalStream(wantVideo);
     } catch (err) {
-      this.rejectIncoming("mic-denied");
+      this.rejectIncoming(wantVideo ? "camera-denied" : "mic-denied");
       this.opts.onEnded(
         err instanceof Error
-          ? `Microphone error: ${err.message}`
-          : "Microphone unavailable",
+          ? `${wantVideo ? "Camera/Mic" : "Microphone"} error: ${err.message}`
+          : `${wantVideo ? "Camera/Mic" : "Microphone"} unavailable`,
       );
       return;
     }
@@ -285,6 +350,61 @@ export class CallManager {
     });
   }
 
+  /**
+   * Toggle the local video track on/off mid-call.
+   * - If a video track exists in the local stream, just enable/disable it
+   *   (no renegotiation needed; the receiver sees a "muted" track).
+   * - If turning on but no video sender exists yet, acquire a camera track and
+   *   add it to the peer connection — onnegotiationneeded fires automatically.
+   */
+  async setVideoEnabled(enabled: boolean): Promise<void> {
+    if (!this.localStream) return;
+
+    const existingTracks = this.localStream.getVideoTracks();
+
+    if (existingTracks.length > 0) {
+      existingTracks.forEach((t) => {
+        t.enabled = enabled;
+      });
+      this.opts.onLocalStream(this.localStream);
+      this.opts.onLocalVideoChange(enabled);
+      return;
+    }
+
+    if (!enabled) return;
+
+    // Need to acquire a camera track and add it.
+    let cameraStream: MediaStream;
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+    } catch (err) {
+      this.opts.onEnded(
+        err instanceof Error
+          ? `Camera error: ${err.message}`
+          : "Camera unavailable",
+      );
+      return;
+    }
+
+    const videoTrack = cameraStream.getVideoTracks()[0];
+    if (!videoTrack) return;
+
+    this.localStream.addTrack(videoTrack);
+    if (this.pc) {
+      this.pc.addTrack(videoTrack, this.localStream);
+    }
+
+    this.opts.onLocalStream(this.localStream);
+    this.opts.onLocalVideoChange(true);
+
+    if (this.session) {
+      this.session = { ...this.session, kind: "video" };
+    }
+  }
+
   destroy(): void {
     this.socket.off("call:invite");
     this.socket.off("call:accept");
@@ -314,9 +434,13 @@ export class CallManager {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = null;
     }
+    this.opts.onLocalStream(null);
     this.opts.onRemoteStream(null);
+    this.opts.onLocalVideoChange(false);
+    this.opts.onRemoteVideoChange(false);
     this.session = null;
     this.pendingIce = [];
     this.remoteDescSet = false;
+    this.negotiating = false;
   }
 }

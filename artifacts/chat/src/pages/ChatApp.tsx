@@ -4,7 +4,12 @@ import { Sidebar } from "@/components/chat/Sidebar";
 import { ConversationView } from "@/components/chat/ConversationView";
 import { CallOverlay } from "@/components/chat/CallOverlay";
 import { connectSocket, disconnectSocket } from "@/lib/socket";
-import { CallManager, type CallState, type CallSession } from "@/lib/webrtc";
+import {
+  CallManager,
+  type CallKind,
+  type CallState,
+  type CallSession,
+} from "@/lib/webrtc";
 import type { Socket } from "socket.io-client";
 import type { ConversationWithPeer } from "@workspace/api-client-react";
 import { MessageCircle } from "lucide-react";
@@ -19,7 +24,10 @@ export default function ChatApp() {
   const callManagerRef = useRef<CallManager | null>(null);
   const [callState, setCallState] = useState<CallState>("idle");
   const [callSession, setCallSession] = useState<CallSession | null>(null);
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [localVideoEnabled, setLocalVideoEnabled] = useState(false);
+  const [remoteVideoEnabled, setRemoteVideoEnabled] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -38,12 +46,14 @@ export default function ChatApp() {
         s.on("disconnect", onDisconnect);
         if (s.connected) setConnected(true);
 
-        // Wire up the call manager once we have a socket
         callManagerRef.current?.destroy();
         callManagerRef.current = new CallManager({
           socket: s,
           onState: (st) => setCallState(st),
+          onLocalStream: (stream) => setLocalStream(stream),
           onRemoteStream: (stream) => setRemoteStream(stream),
+          onLocalVideoChange: (enabled) => setLocalVideoEnabled(enabled),
+          onRemoteVideoChange: (enabled) => setRemoteVideoEnabled(enabled),
           onIncoming: (sess) => {
             setCallSession(sess);
             setCallError(null);
@@ -67,18 +77,21 @@ export default function ChatApp() {
     };
   }, [isSignedIn, getToken]);
 
-  const startCall = async () => {
+  const startCall = async (kind: CallKind) => {
     if (!selected || !callManagerRef.current) return;
     setCallError(null);
     setCallSession({
       callId: "",
       peerUserId: selected.peer.id,
       isCaller: true,
+      kind,
     });
-    await callManagerRef.current.startCall(selected.peer.id);
+    await callManagerRef.current.startCall(selected.peer.id, kind);
     const real = callManagerRef.current.getSession();
     if (real) setCallSession(real);
   };
+
+  const callActive = callState !== "idle" && callState !== "ended";
 
   return (
     <div className="flex h-[100dvh] bg-background">
@@ -91,8 +104,9 @@ export default function ChatApp() {
         <ConversationView
           conversation={selected}
           socket={socket}
-          onStartCall={startCall}
-          callActive={callState !== "idle" && callState !== "ended"}
+          onStartCall={() => startCall("audio")}
+          onStartVideoCall={() => startCall("video")}
+          callActive={callActive}
         />
       ) : (
         <div className="flex-1 flex flex-col items-center justify-center bg-[#efeae2] text-center px-6">
@@ -110,12 +124,16 @@ export default function ChatApp() {
       <CallOverlay
         state={callState}
         session={callSession}
+        localStream={localStream}
         remoteStream={remoteStream}
+        localVideoEnabled={localVideoEnabled}
+        remoteVideoEnabled={remoteVideoEnabled}
         errorMessage={callError}
         onAccept={() => callManagerRef.current?.acceptIncoming()}
         onReject={() => callManagerRef.current?.rejectIncoming()}
         onHangup={() => callManagerRef.current?.endCall()}
         onToggleMute={(m) => callManagerRef.current?.setMuted(m)}
+        onToggleVideo={(v) => callManagerRef.current?.setVideoEnabled(v)}
         onDismiss={() => {
           setCallState("idle");
           setCallSession(null);

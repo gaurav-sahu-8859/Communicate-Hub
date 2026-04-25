@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Phone, Send } from "lucide-react";
+import { Phone, Send, Video } from "lucide-react";
 import { formatTime, formatRelative } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { Socket } from "socket.io-client";
@@ -19,6 +19,7 @@ interface Props {
   conversation: ConversationWithPeer;
   socket: Socket | null;
   onStartCall: () => void;
+  onStartVideoCall: () => void;
   callActive: boolean;
 }
 
@@ -26,6 +27,7 @@ export function ConversationView({
   conversation,
   socket,
   onStartCall,
+  onStartVideoCall,
   callActive,
 }: Props) {
   const { user: clerkUser } = useUser();
@@ -173,6 +175,16 @@ export function ConversationView({
                   : "offline"}
           </div>
         </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          title="Video call"
+          onClick={onStartVideoCall}
+          disabled={callActive}
+          className="text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50"
+        >
+          <Video className="h-5 w-5" />
+        </Button>
         <Button
           variant="ghost"
           size="icon"
